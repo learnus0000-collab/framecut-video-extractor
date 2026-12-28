@@ -13,6 +13,7 @@ import android.media.MediaExtractor;
 import android.media.MediaFormat;
 import android.media.MediaMetadataRetriever;
 import android.media.MediaPlayer;
+import android.media.PlaybackParams;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -77,6 +78,19 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
     private long lastPreviewSeekAt = 0L;
     private boolean isSeeking = false;
     private long pendingSeekMs = -1L;
+    private float selectedSpeed = 1.0f;
+    private boolean isHold2x = false;
+    private boolean wasPlayingBeforeHold = false;
+
+    private final Runnable hold2xTask = () -> {
+        if (mediaPlayer == null || durationMs <= 0) return;
+        isHold2x = true;
+        wasPlayingBeforeHold = isPlaying;
+        if (txtHold2xBadge != null) {
+            txtHold2xBadge.setVisibility(View.VISIBLE);
+        }
+        startPlaybackWithSpeed(2.0f);
+    };
 
     // Hold-to-repeat state
     private int holdDelta = 0;
@@ -113,9 +127,12 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
     private TextView txtTotalTime;
     private TextView txtFrameCounter;
     private TextureView videoTexture;
+    private TextView txtHold2xBadge;
     private ProgressBar loadingSpinner;
     private TextView txtSaveBtn;
     private FrameStripView frameStripView;
+    private final TextView[] speedButtons = new TextView[4];
+    private static final float[] SPEED_VALUES = new float[]{0.25f, 0.5f, 0.75f, 1.0f};
 
     private final Runnable playbackTicker = new Runnable() {
         @Override
@@ -190,9 +207,16 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         txtTotalTime = findViewById(R.id.txtTotalTime);
         txtFrameCounter = findViewById(R.id.txtFrameCounter);
         videoTexture = findViewById(R.id.videoTexture);
+        txtHold2xBadge = findViewById(R.id.txtHold2xBadge);
         loadingSpinner = findViewById(R.id.loadingSpinner);
         txtSaveBtn = findViewById(R.id.txtSaveBtn);
         frameStripView = findViewById(R.id.frameStripView);
+
+        speedButtons[0] = findViewById(R.id.btnSpeed025);
+        speedButtons[1] = findViewById(R.id.btnSpeed050);
+        speedButtons[2] = findViewById(R.id.btnSpeed075);
+        speedButtons[3] = findViewById(R.id.btnSpeed100);
+        updateSpeedUI();
 
         videoTexture.setSurfaceTextureListener(this);
 
@@ -245,8 +269,13 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
             btnMute.setImageResource(isMuted ? R.drawable.ic_volume_off : R.drawable.ic_volume_on);
         });
 
+        for (int i = 0; i < speedButtons.length; i++) {
+            final float speed = SPEED_VALUES[i];
+            speedButtons[i].setOnClickListener(v -> selectSpeed(speed));
+        }
+
         btnPlayPause.setOnClickListener(v -> togglePlayPause());
-        findViewById(R.id.previewStage).setOnClickListener(v -> togglePlayPause());
+        setupPreviewTouch();
 
         setupStepButton(findViewById(R.id.btnPrevFrame), -1);
         setupStepButton(findViewById(R.id.btnNextFrame), 1);
@@ -285,6 +314,51 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         });
 
         findViewById(R.id.btnSaveFrame).setOnClickListener(v -> onSaveClicked());
+    }
+
+    private void setupPreviewTouch() {
+        View stage = findViewById(R.id.previewStage);
+        stage.setOnTouchListener((v, event) -> {
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    mainHandler.removeCallbacks(hold2xTask);
+                    mainHandler.postDelayed(hold2xTask, 220L);
+                    return true;
+                case MotionEvent.ACTION_UP:
+                    mainHandler.removeCallbacks(hold2xTask);
+                    if (isHold2x) {
+                        endHold2x(true);
+                    } else {
+                        togglePlayPause();
+                    }
+                    return true;
+                case MotionEvent.ACTION_CANCEL:
+                    mainHandler.removeCallbacks(hold2xTask);
+                    if (isHold2x) {
+                        endHold2x(true);
+                    }
+                    return true;
+            }
+            return false;
+        });
+    }
+
+    private void selectSpeed(float speed) {
+        selectedSpeed = speed;
+        updateSpeedUI();
+        if (mediaPlayer != null && isPlaying && !isHold2x) {
+            applyPlaybackSpeed(selectedSpeed);
+        }
+    }
+
+    private void updateSpeedUI() {
+        for (int i = 0; i < speedButtons.length; i++) {
+            TextView btn = speedButtons[i];
+            if (btn == null) continue;
+            boolean active = Math.abs(SPEED_VALUES[i] - selectedSpeed) < 0.01f;
+            btn.setBackgroundResource(active ? R.drawable.bg_speed_active : R.drawable.bg_speed_idle);
+            btn.setTextColor(getResources().getColor(active ? R.color.accent_text : R.color.text_secondary, getTheme()));
+        }
     }
 
     private void setupStepButton(View button, int delta) {
@@ -523,6 +597,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
                 seekMediaPlayer(frameToMs(currentFrameIndex), true);
             });
             mediaPlayer.setOnCompletionListener(mp -> {
+                endHold2x(false);
                 isPlaying = false;
                 btnPlayPause.setImageResource(R.drawable.ic_play);
                 updatePositionUI(durationMs, true);
@@ -571,15 +646,74 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
             pausePlayback();
             loadFilmstripThumbnails(currentFrameIndex, 5, true);
         } else {
-            isPlaying = true;
-            btnPlayPause.setImageResource(R.drawable.ic_pause);
-            mediaPlayer.start();
-            mainHandler.removeCallbacks(playbackTicker);
-            mainHandler.post(playbackTicker);
+            startPlaybackWithSpeed(selectedSpeed);
         }
     }
 
+    private void startPlaybackWithSpeed(float speed) {
+        if (mediaPlayer == null) return;
+        try {
+            if (!isPlaying) {
+                mediaPlayer.start();
+                isPlaying = true;
+                btnPlayPause.setImageResource(R.drawable.ic_pause);
+            }
+            applyPlaybackSpeed(speed);
+            mainHandler.removeCallbacks(playbackTicker);
+            mainHandler.post(playbackTicker);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void applyPlaybackSpeed(float speed) {
+        if (mediaPlayer == null) return;
+        try {
+            boolean shouldBePlaying = isPlaying;
+            PlaybackParams params = mediaPlayer.getPlaybackParams();
+            if (params == null) {
+                params = new PlaybackParams();
+            }
+            params.setSpeed(speed);
+            mediaPlayer.setPlaybackParams(params);
+            // Guard against Android OEM MediaPlayers that auto-resume on setPlaybackParams
+            if (!shouldBePlaying && mediaPlayer.isPlaying()) {
+                mediaPlayer.pause();
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void endHold2x(boolean syncFrame) {
+        mainHandler.removeCallbacks(hold2xTask);
+        if (!isHold2x) return;
+        isHold2x = false;
+        if (txtHold2xBadge != null) {
+            txtHold2xBadge.setVisibility(View.GONE);
+        }
+        if (wasPlayingBeforeHold) {
+            applyPlaybackSpeed(selectedSpeed);
+        } else {
+            pausePlayback();
+            if (syncFrame && mediaPlayer != null) {
+                try {
+                    long posMs = mediaPlayer.getCurrentPosition();
+                    updatePositionUI(posMs, true);
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        wasPlayingBeforeHold = false;
+    }
+
     private void pausePlayback() {
+        mainHandler.removeCallbacks(hold2xTask);
+        if (isHold2x) {
+            isHold2x = false;
+            wasPlayingBeforeHold = false;
+            if (txtHold2xBadge != null) {
+                txtHold2xBadge.setVisibility(View.GONE);
+            }
+        }
         if (mediaPlayer != null && isPlaying) {
             try {
                 mediaPlayer.pause();
@@ -827,7 +961,13 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         holdDelta = 0;
         isSeeking = false;
         pendingSeekMs = -1L;
+        isHold2x = false;
+        wasPlayingBeforeHold = false;
+        if (txtHold2xBadge != null) {
+            txtHold2xBadge.setVisibility(View.GONE);
+        }
         filmstripGen.incrementAndGet();
+        mainHandler.removeCallbacks(hold2xTask);
         mainHandler.removeCallbacks(playbackTicker);
         mainHandler.removeCallbacks(holdRepeatTask);
         if (mediaPlayer != null) {
