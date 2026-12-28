@@ -6,6 +6,7 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.database.Cursor;
 import android.graphics.Bitmap;
+import android.graphics.Insets;
 import android.graphics.Matrix;
 import android.graphics.SurfaceTexture;
 import android.media.MediaExtractor;
@@ -17,15 +18,17 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
 import android.util.LruCache;
+import android.view.MotionEvent;
 import android.view.Surface;
 import android.view.TextureView;
 import android.view.View;
+import android.view.WindowInsets;
 import android.widget.Button;
 import android.widget.ImageButton;
-import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.SeekBar;
@@ -45,7 +48,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
     private static final String PREFS_NAME = "framecut_prefs";
     private static final String KEY_FOLDER_URI = "save_folder_uri";
     private static final String KEY_FORMAT = "output_format";
-    private static final int THUMB_WIDTH = 160;
+    private static final int THUMB_WIDTH = 148;
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService metaExecutor = Executors.newSingleThreadExecutor();
@@ -53,7 +56,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
     private final ExecutorService saveExecutor = Executors.newSingleThreadExecutor();
     private final AtomicInteger filmstripGen = new AtomicInteger(0);
 
-    private final LruCache<Long, Bitmap> thumbCache = new LruCache<>(64);
+    private final LruCache<Long, Bitmap> thumbCache = new LruCache<>(96);
 
     // State
     private Uri videoUri;
@@ -64,13 +67,29 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
     private int videoHeight = 0;
     private float videoFps = 30f;
     private long totalFrames = 1L;
-    private long currentFrameIndex = 0L; // 0-based
+    private long currentFrameIndex = 0L;
     private boolean isMuted = false;
     private boolean isPlaying = false;
     private boolean isUserScrubbing = false;
     private boolean pendingSaveAfterFolder = false;
     private boolean isSaving = false;
     private int formatIndex = 0; // 0=PNG, 1=JPG, 2=WEBP
+    private long lastPreviewSeekAt = 0L;
+
+    // Hold-to-repeat state
+    private int holdDelta = 0;
+    private int holdTicks = 0;
+    private final Runnable holdRepeatTask = new Runnable() {
+        @Override
+        public void run() {
+            if (holdDelta == 0) return;
+            holdTicks++;
+            int step = holdTicks > 18 ? 3 : (holdTicks > 8 ? 2 : 1);
+            stepFrame(holdDelta * step, false);
+            long delay = holdTicks > 18 ? 45L : (holdTicks > 8 ? 70L : 110L);
+            mainHandler.postDelayed(this, delay);
+        }
+    };
 
     // Media
     private MediaPlayer mediaPlayer;
@@ -94,7 +113,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
     private TextureView videoTexture;
     private ProgressBar loadingSpinner;
     private TextView txtSaveBtn;
-    private final ImageView[] thumbs = new ImageView[5];
+    private FrameStripView frameStripView;
 
     private final Runnable playbackTicker = new Runnable() {
         @Override
@@ -110,18 +129,36 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         }
     };
 
-    private final Runnable deferredFilmstripTask = this::loadFilmstripAroundCurrent;
-
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_main);
 
+        applySystemBarInsets();
         loadPreferences();
         bindViews();
         setupListeners();
         updateFolderUI();
         updateFormatUI();
+    }
+
+    private void applySystemBarInsets() {
+        View root = findViewById(R.id.rootLayout);
+        if (root == null) return;
+        root.setOnApplyWindowInsetsListener((v, insets) -> {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                Insets bars = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                v.setPadding(bars.left, bars.top, bars.right, bars.bottom);
+            } else {
+                v.setPadding(
+                        insets.getSystemWindowInsetLeft(),
+                        insets.getSystemWindowInsetTop(),
+                        insets.getSystemWindowInsetRight(),
+                        insets.getSystemWindowInsetBottom()
+                );
+            }
+            return insets;
+        });
     }
 
     private void loadPreferences() {
@@ -153,14 +190,38 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         videoTexture = findViewById(R.id.videoTexture);
         loadingSpinner = findViewById(R.id.loadingSpinner);
         txtSaveBtn = findViewById(R.id.txtSaveBtn);
-
-        thumbs[0] = findViewById(R.id.thumb0);
-        thumbs[1] = findViewById(R.id.thumb1);
-        thumbs[2] = findViewById(R.id.thumb2);
-        thumbs[3] = findViewById(R.id.thumb3);
-        thumbs[4] = findViewById(R.id.thumb4);
+        frameStripView = findViewById(R.id.frameStripView);
 
         videoTexture.setSurfaceTextureListener(this);
+
+        frameStripView.setThumbnailProvider(new FrameStripView.ThumbnailProvider() {
+            @Override
+            public Bitmap getCachedThumbnail(long frameIndex) {
+                return thumbCache.get(frameIndex);
+            }
+
+            @Override
+            public void requestThumbnails(long centerFrame, int halfWindow, boolean exactCenter) {
+                loadFilmstripThumbnails(centerFrame, halfWindow, exactCenter);
+            }
+        });
+
+        frameStripView.setOnScrollListener((frameIndex, isSettled) -> {
+            pausePlayback();
+            currentFrameIndex = frameIndex;
+            long targetMs = frameToMs(frameIndex);
+            seekBar.setProgress((int) Math.min(seekBar.getMax(), frameIndex));
+            updateLabelsForFrame(frameIndex, targetMs);
+
+            long now = SystemClock.uptimeMillis();
+            if (isSettled) {
+                lastPreviewSeekAt = now;
+                seekMediaPlayer(targetMs, true);
+            } else if (now - lastPreviewSeekAt >= 55L) {
+                lastPreviewSeekAt = now;
+                seekMediaPlayer(targetMs, false);
+            }
+        });
     }
 
     private void setupListeners() {
@@ -185,17 +246,8 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         btnPlayPause.setOnClickListener(v -> togglePlayPause());
         findViewById(R.id.previewStage).setOnClickListener(v -> togglePlayPause());
 
-        findViewById(R.id.btnPrevFrame).setOnClickListener(v -> stepFrame(-1));
-        findViewById(R.id.btnNextFrame).setOnClickListener(v -> stepFrame(1));
-
-        for (int i = 0; i < 5; i++) {
-            final int offset = i - 2;
-            thumbs[i].setOnClickListener(v -> {
-                if (offset != 0) {
-                    stepFrame(offset);
-                }
-            });
-        }
+        setupStepButton(findViewById(R.id.btnPrevFrame), -1);
+        setupStepButton(findViewById(R.id.btnNextFrame), 1);
 
         seekBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override
@@ -205,9 +257,14 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
                 long targetFrame = Math.max(0L, Math.min(totalFrames - 1, progress));
                 currentFrameIndex = targetFrame;
                 long targetMs = frameToMs(targetFrame);
-                seekMediaPlayer(targetMs);
                 updateLabelsForFrame(targetFrame, targetMs);
-                scheduleFilmstripLoad(120);
+                frameStripView.setCurrentFrame(targetFrame, false);
+
+                long now = SystemClock.uptimeMillis();
+                if (now - lastPreviewSeekAt >= 55L) {
+                    lastPreviewSeekAt = now;
+                    seekMediaPlayer(targetMs, false);
+                }
             }
 
             @Override
@@ -219,11 +276,39 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
             @Override
             public void onStopTrackingTouch(SeekBar bar) {
                 isUserScrubbing = false;
-                scheduleFilmstripLoad(0);
+                long targetMs = frameToMs(currentFrameIndex);
+                seekMediaPlayer(targetMs, true);
+                loadFilmstripThumbnails(currentFrameIndex, 5, true);
             }
         });
 
         findViewById(R.id.btnSaveFrame).setOnClickListener(v -> onSaveClicked());
+    }
+
+    private void setupStepButton(View button, int delta) {
+        button.setOnTouchListener((v, event) -> {
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    v.setPressed(true);
+                    pausePlayback();
+                    stepFrame(delta, true);
+                    holdDelta = delta;
+                    holdTicks = 0;
+                    mainHandler.removeCallbacks(holdRepeatTask);
+                    mainHandler.postDelayed(holdRepeatTask, 320L);
+                    return true;
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    v.setPressed(false);
+                    holdDelta = 0;
+                    holdTicks = 0;
+                    mainHandler.removeCallbacks(holdRepeatTask);
+                    seekMediaPlayer(frameToMs(currentFrameIndex), true);
+                    loadFilmstripThumbnails(currentFrameIndex, 5, true);
+                    return true;
+            }
+            return false;
+        });
     }
 
     private void openVideoPicker() {
@@ -310,9 +395,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         homeView.setVisibility(View.GONE);
         captureView.setVisibility(View.VISIBLE);
         loadingSpinner.setVisibility(View.VISIBLE);
-        for (ImageView iv : thumbs) iv.setImageBitmap(null);
 
-        // Fast metadata extraction (takes ~20-80ms even for 40+ minute videos!)
         metaExecutor.execute(() -> {
             long dur = 0L;
             int w = 0;
@@ -350,7 +433,6 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
                 }
             }
 
-            // Initialize reusable lazy retriever for thumbnails
             MediaMetadataRetriever ret = new MediaMetadataRetriever();
             try {
                 ret.setDataSource(this, uri);
@@ -397,12 +479,14 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
                 txtTotalTime.setText(formatTotalTime(durationMs));
                 seekBar.setMax((int) Math.min(Integer.MAX_VALUE, Math.max(1L, totalFrames - 1)));
                 seekBar.setProgress(0);
+                frameStripView.setTotalFrames(totalFrames);
+                frameStripView.setCurrentFrame(0L, false);
                 updateLabelsForFrame(0L, 0L);
 
                 if (videoTexture.isAvailable()) {
                     initMediaPlayer();
                 }
-                scheduleFilmstripLoad(0);
+                loadFilmstripThumbnails(0L, 5, true);
             });
         });
     }
@@ -423,7 +507,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
                 videoHeight = mp.getVideoHeight() > 0 ? mp.getVideoHeight() : videoHeight;
                 applyTextureTransform();
                 applyVolume();
-                seekMediaPlayer(frameToMs(currentFrameIndex));
+                seekMediaPlayer(frameToMs(currentFrameIndex), true);
             });
             mediaPlayer.setOnCompletionListener(mp -> {
                 isPlaying = false;
@@ -448,10 +532,8 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         float viewRatio = (float) viewW / viewH;
 
         if (videoRatio > viewRatio) {
-            // Video is wider: fit width, letterbox height
             scaleY = viewRatio / videoRatio;
         } else {
-            // Video is taller: fit height, pillarbox width
             scaleX = videoRatio / viewRatio;
         }
 
@@ -474,7 +556,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         if (mediaPlayer == null) return;
         if (isPlaying) {
             pausePlayback();
-            scheduleFilmstripLoad(0);
+            loadFilmstripThumbnails(currentFrameIndex, 5, true);
         } else {
             isPlaying = true;
             btnPlayPause.setImageResource(R.drawable.ic_pause);
@@ -496,24 +578,24 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         mainHandler.removeCallbacks(playbackTicker);
     }
 
-    private void stepFrame(int delta) {
+    private void stepFrame(int delta, boolean exactSeek) {
         if (durationMs <= 0) return;
-        pausePlayback();
         long target = Math.max(0L, Math.min(totalFrames - 1, currentFrameIndex + delta));
         currentFrameIndex = target;
         long ms = frameToMs(target);
         seekBar.setProgress((int) Math.min(seekBar.getMax(), target));
-        seekMediaPlayer(ms);
+        frameStripView.setCurrentFrame(target, false);
+        seekMediaPlayer(ms, exactSeek);
         updateLabelsForFrame(target, ms);
-        scheduleFilmstripLoad(40);
     }
 
-    private void seekMediaPlayer(long ms) {
+    private void seekMediaPlayer(long ms, boolean exact) {
         if (mediaPlayer == null) return;
         try {
             long clamped = Math.max(0L, Math.min(durationMs, ms));
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                mediaPlayer.seekTo(clamped, MediaPlayer.SEEK_CLOSEST);
+                int mode = exact ? MediaPlayer.SEEK_CLOSEST : MediaPlayer.SEEK_CLOSEST_SYNC;
+                mediaPlayer.seekTo(clamped, mode);
             } else {
                 mediaPlayer.seekTo((int) clamped);
             }
@@ -521,14 +603,15 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         }
     }
 
-    private void updatePositionUI(long posMs, boolean refreshStrip) {
+    private void updatePositionUI(long posMs, boolean refreshExact) {
         long clampedMs = Math.max(0L, Math.min(durationMs, posMs));
         long frameIdx = Math.max(0L, Math.min(totalFrames - 1, Math.round((clampedMs / 1000.0) * videoFps)));
         currentFrameIndex = frameIdx;
         seekBar.setProgress((int) Math.min(seekBar.getMax(), frameIdx));
+        frameStripView.setCurrentFrame(frameIdx, false);
         updateLabelsForFrame(frameIdx, clampedMs);
-        if (refreshStrip) {
-            scheduleFilmstripLoad(0);
+        if (refreshExact) {
+            loadFilmstripThumbnails(frameIdx, 5, true);
         }
     }
 
@@ -556,73 +639,60 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         return String.format(Locale.US, "%02d:%02d", mins, secs);
     }
 
-    private void scheduleFilmstripLoad(long delayMs) {
-        mainHandler.removeCallbacks(deferredFilmstripTask);
-        mainHandler.postDelayed(deferredFilmstripTask, delayMs);
-    }
-
-    private void loadFilmstripAroundCurrent() {
+    private void loadFilmstripThumbnails(long centerFrame, int halfWindow, boolean exactCenter) {
         if (videoUri == null || durationMs <= 0) return;
         final int gen = filmstripGen.incrementAndGet();
-        final long center = currentFrameIndex;
 
-        // Immediately paint any cached thumbnails for zero-latency scrubbing
-        for (int i = 0; i < 5; i++) {
-            long fIdx = center + (i - 2);
-            if (fIdx < 0 || fIdx >= totalFrames) {
-                thumbs[i].setImageBitmap(null);
-            } else {
-                Bitmap cached = thumbCache.get(fIdx);
-                if (cached != null && !cached.isRecycled()) {
-                    thumbs[i].setImageBitmap(cached);
-                }
-            }
-        }
-
-        // Decode uncached thumbnails lazily on background thread
         thumbExecutor.execute(() -> {
-            // Load center frame first so user sees active frame immediately
-            int[] order = new int[]{2, 1, 3, 0, 4};
-            for (int slot : order) {
+            // Decode outward from center so visible active frame always paints first
+            for (int dist = 0; dist <= halfWindow; dist++) {
                 if (filmstripGen.get() != gen) return;
-                final long fIdx = center + (slot - 2);
-                if (fIdx < 0 || fIdx >= totalFrames) continue;
-                if (thumbCache.get(fIdx) != null) continue;
-
-                long timeUs = frameToMs(fIdx) * 1000L;
-                Bitmap bmp = null;
-                synchronized (thumbRetrieverLock) {
-                    if (thumbRetriever == null) return;
-                    try {
-                        int opt = (slot == 2)
-                                ? MediaMetadataRetriever.OPTION_CLOSEST
-                                : MediaMetadataRetriever.OPTION_CLOSEST_SYNC;
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1 && videoWidth > 0 && videoHeight > 0) {
-                            int th = Math.max(1, Math.round((float) videoHeight * THUMB_WIDTH / videoWidth));
-                            bmp = thumbRetriever.getScaledFrameAtTime(timeUs, opt, THUMB_WIDTH, th);
-                        } else {
-                            Bitmap full = thumbRetriever.getFrameAtTime(timeUs, opt);
-                            if (full != null) {
-                                int th = Math.max(1, Math.round((float) full.getHeight() * THUMB_WIDTH / full.getWidth()));
-                                bmp = Bitmap.createScaledBitmap(full, THUMB_WIDTH, th, true);
-                                if (bmp != full) full.recycle();
-                            }
-                        }
-                    } catch (Exception ignored) {
-                    }
-                }
-
-                if (bmp != null) {
-                    thumbCache.put(fIdx, bmp);
-                    final Bitmap finalBmp = bmp;
-                    mainHandler.post(() -> {
-                        if (filmstripGen.get() == gen) {
-                            thumbs[slot].setImageBitmap(finalBmp);
-                        }
-                    });
+                if (dist == 0) {
+                    decodeAndCacheThumb(centerFrame, exactCenter, gen);
+                } else {
+                    decodeAndCacheThumb(centerFrame - dist, false, gen);
+                    if (filmstripGen.get() != gen) return;
+                    decodeAndCacheThumb(centerFrame + dist, false, gen);
                 }
             }
         });
+    }
+
+    private void decodeAndCacheThumb(long fIdx, boolean exact, int gen) {
+        if (fIdx < 0 || fIdx >= totalFrames) return;
+        if (!exact && thumbCache.get(fIdx) != null) return;
+
+        long timeUs = frameToMs(fIdx) * 1000L;
+        Bitmap bmp = null;
+        synchronized (thumbRetrieverLock) {
+            if (thumbRetriever == null) return;
+            try {
+                int opt = exact
+                        ? MediaMetadataRetriever.OPTION_CLOSEST
+                        : MediaMetadataRetriever.OPTION_CLOSEST_SYNC;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1 && videoWidth > 0 && videoHeight > 0) {
+                    int th = Math.max(1, Math.round((float) videoHeight * THUMB_WIDTH / videoWidth));
+                    bmp = thumbRetriever.getScaledFrameAtTime(timeUs, opt, THUMB_WIDTH, th);
+                } else {
+                    Bitmap full = thumbRetriever.getFrameAtTime(timeUs, opt);
+                    if (full != null) {
+                        int th = Math.max(1, Math.round((float) full.getHeight() * THUMB_WIDTH / full.getWidth()));
+                        bmp = Bitmap.createScaledBitmap(full, THUMB_WIDTH, th, true);
+                        if (bmp != full) full.recycle();
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+        }
+
+        if (bmp != null) {
+            thumbCache.put(fIdx, bmp);
+            mainHandler.post(() -> {
+                if (filmstripGen.get() == gen) {
+                    frameStripView.refreshThumbnails();
+                }
+            });
+        }
     }
 
     private void onSaveClicked() {
@@ -726,9 +796,10 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
     }
 
     private void releaseMedia() {
+        holdDelta = 0;
         filmstripGen.incrementAndGet();
         mainHandler.removeCallbacks(playbackTicker);
-        mainHandler.removeCallbacks(deferredFilmstripTask);
+        mainHandler.removeCallbacks(holdRepeatTask);
         if (mediaPlayer != null) {
             try {
                 mediaPlayer.release();

@@ -1,8 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/rootLayout"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:background="@color/bg_primary"
+    android:fitsSystemWindows="true"
     android:orientation="vertical">
 
     <!-- ==================== HOME / VIDEO PICKER VIEW ==================== -->
@@ -328,75 +330,13 @@
                 android:scaleType="fitCenter"
                 android:src="@drawable/ic_chevron_left" />
 
-            <LinearLayout
+            <com.framecut.extractor.FrameStripView
+                android:id="@+id/frameStripView"
                 android:layout_width="0dp"
-                android:layout_height="76dp"
+                android:layout_height="82dp"
                 android:layout_marginStart="6dp"
                 android:layout_marginEnd="6dp"
-                android:layout_weight="1"
-                android:gravity="center"
-                android:orientation="horizontal">
-
-                <ImageView
-                    android:id="@+id/thumb0"
-                    android:layout_width="0dp"
-                    android:layout_height="64dp"
-                    android:layout_marginEnd="3dp"
-                    android:layout_weight="1"
-                    android:alpha="0.55"
-                    android:background="#0F1C2E"
-                    android:contentDescription="Previous 2 frames"
-                    android:scaleType="centerCrop" />
-
-                <ImageView
-                    android:id="@+id/thumb1"
-                    android:layout_width="0dp"
-                    android:layout_height="64dp"
-                    android:layout_marginEnd="3dp"
-                    android:layout_weight="1"
-                    android:alpha="0.72"
-                    android:background="#0F1C2E"
-                    android:contentDescription="Previous frame"
-                    android:scaleType="centerCrop" />
-
-                <FrameLayout
-                    android:layout_width="0dp"
-                    android:layout_height="76dp"
-                    android:layout_marginEnd="3dp"
-                    android:layout_weight="1.22"
-                    android:background="@drawable/bg_thumb_active"
-                    android:padding="2.5dp">
-
-                    <ImageView
-                        android:id="@+id/thumb2"
-                        android:layout_width="match_parent"
-                        android:layout_height="match_parent"
-                        android:background="#0F1C2E"
-                        android:contentDescription="Current frame"
-                        android:scaleType="centerCrop" />
-                </FrameLayout>
-
-                <ImageView
-                    android:id="@+id/thumb3"
-                    android:layout_width="0dp"
-                    android:layout_height="64dp"
-                    android:layout_marginEnd="3dp"
-                    android:layout_weight="1"
-                    android:alpha="0.72"
-                    android:background="#0F1C2E"
-                    android:contentDescription="Next frame"
-                    android:scaleType="centerCrop" />
-
-                <ImageView
-                    android:id="@+id/thumb4"
-                    android:layout_width="0dp"
-                    android:layout_height="64dp"
-                    android:layout_weight="1"
-                    android:alpha="0.55"
-                    android:background="#0F1C2E"
-                    android:contentDescription="Next 2 frames"
-                    android:scaleType="centerCrop" />
-            </LinearLayout>
+                android:layout_weight="1" />
 
             <ImageButton
                 android:id="@+id/btnNextFrame"
