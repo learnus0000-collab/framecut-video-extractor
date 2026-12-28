@@ -82,14 +82,17 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
     private boolean isHold2x = false;
     private boolean wasPlayingBeforeHold = false;
 
-    private final Runnable hold2xTask = () -> {
-        if (mediaPlayer == null || durationMs <= 0) return;
-        isHold2x = true;
-        wasPlayingBeforeHold = isPlaying;
-        if (txtHold2xBadge != null) {
-            txtHold2xBadge.setVisibility(View.VISIBLE);
+    private final Runnable hold2xTask = new Runnable() {
+        @Override
+        public void run() {
+            if (mediaPlayer == null || durationMs <= 0) return;
+            isHold2x = true;
+            wasPlayingBeforeHold = isPlaying;
+            if (txtHold2xBadge != null) {
+                txtHold2xBadge.setVisibility(View.VISIBLE);
+            }
+            startPlaybackWithSpeed(2.0f);
         }
-        startPlaybackWithSpeed(2.0f);
     };
 
     // Hold-to-repeat state
