@@ -1,16 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">FrameCut</string>
-    <string name="app_subtitle">Video Frame Extractor</string>
+    <string name="manual_capture">Manual Capture</string>
     <string name="select_video">Select Video</string>
     <string name="select_folder">Save Folder</string>
-    <string name="extract_frames">Extract Frames</string>
-    <string name="stop_extraction">Stop</string>
-    <string name="select_all">All</string>
-    <string name="clear_selection">Clear</string>
-    <string name="invert_selection">Invert</string>
-    <string name="save_selected">Save Selected</string>
-    <string name="save_all">Save All</string>
-    <string name="empty_title">Pick a video to separate every frame</string>
-    <string name="empty_subtitle">All processing happens on your device. Select any folder to save individual frames or all frames at once.</string>
+    <string name="save">Save</string>
 </resources>

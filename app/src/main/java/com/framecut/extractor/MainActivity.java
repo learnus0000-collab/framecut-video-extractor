@@ -1,13 +1,17 @@
 package com.framecut.extractor;
 
 import android.app.Activity;
-import android.app.Dialog;
 import android.content.ContentResolver;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.database.Cursor;
 import android.graphics.Bitmap;
-import android.graphics.BitmapFactory;
+import android.graphics.Matrix;
+import android.graphics.SurfaceTexture;
+import android.media.MediaExtractor;
+import android.media.MediaFormat;
 import android.media.MediaMetadataRetriever;
+import android.media.MediaPlayer;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -15,182 +19,214 @@ import android.os.Handler;
 import android.os.Looper;
 import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
+import android.util.LruCache;
+import android.view.Surface;
+import android.view.TextureView;
 import android.view.View;
-import android.view.Window;
-import android.widget.ArrayAdapter;
 import android.widget.Button;
-import android.widget.GridView;
+import android.widget.ImageButton;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
-import android.widget.Spinner;
+import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.Toast;
 
-import java.io.File;
-import java.io.FileInputStream;
-import java.io.FileOutputStream;
-import java.io.InputStream;
 import java.io.OutputStream;
-import java.util.ArrayList;
-import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
-public class MainActivity extends Activity {
+public class MainActivity extends Activity implements TextureView.SurfaceTextureListener {
 
     private static final int REQ_PICK_VIDEO = 1001;
     private static final int REQ_PICK_FOLDER = 1002;
-    private static final int THUMB_MAX_WIDTH = 280;
+    private static final String PREFS_NAME = "framecut_prefs";
+    private static final String KEY_FOLDER_URI = "save_folder_uri";
+    private static final String KEY_FORMAT = "output_format";
+    private static final int THUMB_WIDTH = 160;
 
-    private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
-    private final List<FrameItem> frames = new ArrayList<>();
-    private final AtomicBoolean cancelRequested = new AtomicBoolean(false);
+    private final ExecutorService metaExecutor = Executors.newSingleThreadExecutor();
+    private final ExecutorService thumbExecutor = Executors.newSingleThreadExecutor();
+    private final ExecutorService saveExecutor = Executors.newSingleThreadExecutor();
+    private final AtomicInteger filmstripGen = new AtomicInteger(0);
 
-    private FrameAdapter adapter;
-    private Uri selectedVideoUri;
-    private Uri saveFolderTreeUri;
-    private String videoDisplayName = "video";
-    private long videoDurationMs = 0L;
+    private final LruCache<Long, Bitmap> thumbCache = new LruCache<>(64);
+
+    // State
+    private Uri videoUri;
+    private Uri saveFolderUri;
+    private String videoName = "frame";
+    private long durationMs = 0L;
     private int videoWidth = 0;
     private int videoHeight = 0;
-    private boolean isBusy = false;
-    private List<FrameItem> pendingSaveList = null;
+    private float videoFps = 30f;
+    private long totalFrames = 1L;
+    private long currentFrameIndex = 0L; // 0-based
+    private boolean isMuted = false;
+    private boolean isPlaying = false;
+    private boolean isUserScrubbing = false;
+    private boolean pendingSaveAfterFolder = false;
+    private boolean isSaving = false;
+    private int formatIndex = 0; // 0=PNG, 1=JPG, 2=WEBP
+
+    // Media
+    private MediaPlayer mediaPlayer;
+    private Surface videoSurface;
+    private MediaMetadataRetriever thumbRetriever;
+    private final Object thumbRetrieverLock = new Object();
 
     // Views
-    private LinearLayout emptyState;
-    private LinearLayout workspace;
-    private LinearLayout progressWrap;
-    private LinearLayout selectionBar;
-    private LinearLayout saveBar;
-    private Button btnSelectFolder;
-    private Button btnExtract;
-    private Button btnStop;
-    private Button btnSaveSelected;
-    private Button btnSaveAll;
-    private TextView txtVideoName;
-    private TextView txtVideoMeta;
-    private TextView txtFolderStatus;
-    private TextView txtProgress;
-    private TextView txtSelectionCount;
-    private ProgressBar progressBar;
-    private Spinner spinnerFps;
-    private Spinner spinnerFormat;
-    private GridView gridFrames;
+    private LinearLayout homeView;
+    private LinearLayout captureView;
+    private Button btnHomeFolder;
+    private TextView txtHomeFolder;
+    private TextView txtFpsBadge;
+    private TextView btnFormatToggle;
+    private ImageButton btnMute;
+    private ImageButton btnPlayPause;
+    private SeekBar seekBar;
+    private TextView txtCurrentTime;
+    private TextView txtTotalTime;
+    private TextView txtFrameCounter;
+    private TextureView videoTexture;
+    private ProgressBar loadingSpinner;
+    private TextView txtSaveBtn;
+    private final ImageView[] thumbs = new ImageView[5];
+
+    private final Runnable playbackTicker = new Runnable() {
+        @Override
+        public void run() {
+            if (mediaPlayer != null && isPlaying && !isUserScrubbing) {
+                try {
+                    long posMs = mediaPlayer.getCurrentPosition();
+                    updatePositionUI(posMs, false);
+                } catch (Exception ignored) {
+                }
+                mainHandler.postDelayed(this, 60);
+            }
+        }
+    };
+
+    private final Runnable deferredFilmstripTask = this::loadFilmstripAroundCurrent;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_main);
 
+        loadPreferences();
         bindViews();
-        setupSpinners();
         setupListeners();
+        updateFolderUI();
+        updateFormatUI();
+    }
+
+    private void loadPreferences() {
+        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        formatIndex = prefs.getInt(KEY_FORMAT, 0);
+        String saved = prefs.getString(KEY_FOLDER_URI, null);
+        if (saved != null) {
+            try {
+                saveFolderUri = Uri.parse(saved);
+            } catch (Exception ignored) {
+                saveFolderUri = null;
+            }
+        }
     }
 
     private void bindViews() {
-        emptyState = findViewById(R.id.emptyState);
-        workspace = findViewById(R.id.workspace);
-        progressWrap = findViewById(R.id.progressWrap);
-        selectionBar = findViewById(R.id.selectionBar);
-        saveBar = findViewById(R.id.saveBar);
-        btnSelectFolder = findViewById(R.id.btnSelectFolder);
-        btnExtract = findViewById(R.id.btnExtract);
-        btnStop = findViewById(R.id.btnStop);
-        btnSaveSelected = findViewById(R.id.btnSaveSelected);
-        btnSaveAll = findViewById(R.id.btnSaveAll);
-        txtVideoName = findViewById(R.id.txtVideoName);
-        txtVideoMeta = findViewById(R.id.txtVideoMeta);
-        txtFolderStatus = findViewById(R.id.txtFolderStatus);
-        txtProgress = findViewById(R.id.txtProgress);
-        txtSelectionCount = findViewById(R.id.txtSelectionCount);
-        progressBar = findViewById(R.id.progressBar);
-        spinnerFps = findViewById(R.id.spinnerFps);
-        spinnerFormat = findViewById(R.id.spinnerFormat);
-        gridFrames = findViewById(R.id.gridFrames);
+        homeView = findViewById(R.id.homeView);
+        captureView = findViewById(R.id.captureView);
+        btnHomeFolder = findViewById(R.id.btnHomeFolder);
+        txtHomeFolder = findViewById(R.id.txtHomeFolder);
+        txtFpsBadge = findViewById(R.id.txtFpsBadge);
+        btnFormatToggle = findViewById(R.id.btnFormatToggle);
+        btnMute = findViewById(R.id.btnMute);
+        btnPlayPause = findViewById(R.id.btnPlayPause);
+        seekBar = findViewById(R.id.seekBar);
+        txtCurrentTime = findViewById(R.id.txtCurrentTime);
+        txtTotalTime = findViewById(R.id.txtTotalTime);
+        txtFrameCounter = findViewById(R.id.txtFrameCounter);
+        videoTexture = findViewById(R.id.videoTexture);
+        loadingSpinner = findViewById(R.id.loadingSpinner);
+        txtSaveBtn = findViewById(R.id.txtSaveBtn);
 
-        adapter = new FrameAdapter(this, frames, this::showPreviewDialog);
-        gridFrames.setAdapter(adapter);
-    }
+        thumbs[0] = findViewById(R.id.thumb0);
+        thumbs[1] = findViewById(R.id.thumb1);
+        thumbs[2] = findViewById(R.id.thumb2);
+        thumbs[3] = findViewById(R.id.thumb3);
+        thumbs[4] = findViewById(R.id.thumb4);
 
-    private void setupSpinners() {
-        String[] fpsOptions = new String[]{
-                "1 fps", "2 fps", "5 fps", "10 fps", "15 fps", "24 fps (All)", "30 fps (All)", "Every 2 sec"
-        };
-        ArrayAdapter<String> fpsAdapter = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, fpsOptions);
-        fpsAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
-        spinnerFps.setAdapter(fpsAdapter);
-        spinnerFps.setSelection(1); // default 2 fps on mobile for instant speed; user can pick 24/30 fps
-
-        String[] formatOptions = new String[]{"PNG (Lossless)", "JPEG (92%)", "WebP (90%)"};
-        ArrayAdapter<String> fmtAdapter = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, formatOptions);
-        fmtAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
-        spinnerFormat.setAdapter(fmtAdapter);
-        spinnerFormat.setSelection(0);
+        videoTexture.setSurfaceTextureListener(this);
     }
 
     private void setupListeners() {
-        findViewById(R.id.btnChooseVideo).setOnClickListener(v -> openVideoPicker());
-        findViewById(R.id.btnPickVideoTop).setOnClickListener(v -> openVideoPicker());
-        btnSelectFolder.setOnClickListener(v -> openFolderPicker());
+        findViewById(R.id.btnSelectVideo).setOnClickListener(v -> openVideoPicker());
+        btnHomeFolder.setOnClickListener(v -> openFolderPicker());
+        findViewById(R.id.btnCaptureFolder).setOnClickListener(v -> openFolderPicker());
+        findViewById(R.id.btnBack).setOnClickListener(v -> closeCaptureView());
 
-        btnExtract.setOnClickListener(v -> startExtraction());
-        btnStop.setOnClickListener(v -> {
-            cancelRequested.set(true);
-            btnStop.setEnabled(false);
+        btnFormatToggle.setOnClickListener(v -> {
+            formatIndex = (formatIndex + 1) % 3;
+            getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().putInt(KEY_FORMAT, formatIndex).apply();
+            updateFormatUI();
+            Toast.makeText(this, "Save format: " + getFormatLabel(), Toast.LENGTH_SHORT).show();
         });
 
-        gridFrames.setOnItemClickListener((parent, view, position, id) -> {
-            if (position >= 0 && position < frames.size()) {
-                FrameItem item = frames.get(position);
-                item.selected = !item.selected;
-                adapter.notifyDataSetChanged();
-                updateSelectionUI();
+        btnMute.setOnClickListener(v -> {
+            isMuted = !isMuted;
+            applyVolume();
+            btnMute.setImageResource(isMuted ? R.drawable.ic_volume_off : R.drawable.ic_volume_on);
+        });
+
+        btnPlayPause.setOnClickListener(v -> togglePlayPause());
+        findViewById(R.id.previewStage).setOnClickListener(v -> togglePlayPause());
+
+        findViewById(R.id.btnPrevFrame).setOnClickListener(v -> stepFrame(-1));
+        findViewById(R.id.btnNextFrame).setOnClickListener(v -> stepFrame(1));
+
+        for (int i = 0; i < 5; i++) {
+            final int offset = i - 2;
+            thumbs[i].setOnClickListener(v -> {
+                if (offset != 0) {
+                    stepFrame(offset);
+                }
+            });
+        }
+
+        seekBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) {
+                if (!fromUser || durationMs <= 0) return;
+                pausePlayback();
+                long targetFrame = Math.max(0L, Math.min(totalFrames - 1, progress));
+                currentFrameIndex = targetFrame;
+                long targetMs = frameToMs(targetFrame);
+                seekMediaPlayer(targetMs);
+                updateLabelsForFrame(targetFrame, targetMs);
+                scheduleFilmstripLoad(120);
+            }
+
+            @Override
+            public void onStartTrackingTouch(SeekBar bar) {
+                isUserScrubbing = true;
+                pausePlayback();
+            }
+
+            @Override
+            public void onStopTrackingTouch(SeekBar bar) {
+                isUserScrubbing = false;
+                scheduleFilmstripLoad(0);
             }
         });
 
-        findViewById(R.id.btnSelectAll).setOnClickListener(v -> {
-            for (FrameItem item : frames) item.selected = true;
-            adapter.notifyDataSetChanged();
-            updateSelectionUI();
-        });
-
-        findViewById(R.id.btnClear).setOnClickListener(v -> {
-            for (FrameItem item : frames) item.selected = false;
-            adapter.notifyDataSetChanged();
-            updateSelectionUI();
-        });
-
-        findViewById(R.id.btnInvert).setOnClickListener(v -> {
-            for (FrameItem item : frames) item.selected = !item.selected;
-            adapter.notifyDataSetChanged();
-            updateSelectionUI();
-        });
-
-        btnSaveSelected.setOnClickListener(v -> {
-            List<FrameItem> selected = new ArrayList<>();
-            for (FrameItem item : frames) {
-                if (item.selected) selected.add(item);
-            }
-            if (!selected.isEmpty()) {
-                requestSaveFrames(selected);
-            }
-        });
-
-        btnSaveAll.setOnClickListener(v -> {
-            if (!frames.isEmpty()) {
-                requestSaveFrames(new ArrayList<>(frames));
-            }
-        });
+        findViewById(R.id.btnSaveFrame).setOnClickListener(v -> onSaveClicked());
     }
 
     private void openVideoPicker() {
-        if (isBusy) {
-            Toast.makeText(this, "Please wait for the current task to finish.", Toast.LENGTH_SHORT).show();
-            return;
-        }
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
         intent.setType("video/*");
@@ -208,49 +244,466 @@ public class MainActivity extends Activity {
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         if (resultCode != RESULT_OK || data == null || data.getData() == null) {
-            pendingSaveList = null;
+            pendingSaveAfterFolder = false;
             return;
         }
 
         Uri uri = data.getData();
         if (requestCode == REQ_PICK_VIDEO) {
-            loadVideo(uri);
+            openVideo(uri);
         } else if (requestCode == REQ_PICK_FOLDER) {
-            saveFolderTreeUri = uri;
+            saveFolderUri = uri;
             int flags = data.getFlags() & (Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
             try {
                 getContentResolver().takePersistableUriPermission(uri, flags);
             } catch (Exception ignored) {
             }
+            getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().putString(KEY_FOLDER_URI, uri.toString()).apply();
             updateFolderUI();
-            if (pendingSaveList != null && !pendingSaveList.isEmpty()) {
-                List<FrameItem> toSave = pendingSaveList;
-                pendingSaveList = null;
-                saveFramesToFolder(toSave);
+
+            if (pendingSaveAfterFolder) {
+                pendingSaveAfterFolder = false;
+                saveCurrentFrame();
             } else {
-                Toast.makeText(this, "Save folder selected!", Toast.LENGTH_SHORT).show();
+                Toast.makeText(this, "Save folder updated!", Toast.LENGTH_SHORT).show();
             }
         }
     }
 
     private void updateFolderUI() {
-        if (saveFolderTreeUri != null) {
-            String docId = DocumentsContract.getTreeDocumentId(saveFolderTreeUri);
+        if (saveFolderUri != null) {
+            String docId = DocumentsContract.getTreeDocumentId(saveFolderUri);
             String label = docId;
-            int slash = docId.lastIndexOf('/');
-            int colon = docId.lastIndexOf(':');
-            int cut = Math.max(slash, colon);
+            int cut = Math.max(docId.lastIndexOf('/'), docId.lastIndexOf(':'));
             if (cut >= 0 && cut + 1 < docId.length()) {
                 label = docId.substring(cut + 1);
             }
-            btnSelectFolder.setBackgroundResource(R.drawable.bg_btn_folder_active);
-            btnSelectFolder.setText(label.length() > 12 ? label.substring(0, 12) + "\u2026" : label);
-            txtFolderStatus.setText("Save folder: " + label);
+            btnHomeFolder.setText(label.length() > 14 ? label.substring(0, 14) + "\u2026" : label);
+            btnHomeFolder.setBackgroundResource(R.drawable.bg_btn_folder_active);
+            txtHomeFolder.setText("Save folder: " + label);
         } else {
-            btnSelectFolder.setBackgroundResource(R.drawable.bg_btn_secondary);
-            btnSelectFolder.setText(R.string.select_folder);
-            txtFolderStatus.setText("Save folder: Not selected");
+            btnHomeFolder.setText(R.string.select_folder);
+            btnHomeFolder.setBackgroundResource(R.drawable.bg_btn_secondary);
+            txtHomeFolder.setText("Save folder: Tap above to choose");
         }
+    }
+
+    private String getFormatLabel() {
+        if (formatIndex == 1) return "JPG";
+        if (formatIndex == 2) return "WEBP";
+        return "PNG";
+    }
+
+    private void updateFormatUI() {
+        btnFormatToggle.setText(getFormatLabel());
+    }
+
+    private void openVideo(Uri uri) {
+        releaseMedia();
+        thumbCache.evictAll();
+        videoUri = uri;
+        videoName = queryDisplayName(uri);
+        currentFrameIndex = 0L;
+        isPlaying = false;
+        btnPlayPause.setImageResource(R.drawable.ic_play);
+
+        homeView.setVisibility(View.GONE);
+        captureView.setVisibility(View.VISIBLE);
+        loadingSpinner.setVisibility(View.VISIBLE);
+        for (ImageView iv : thumbs) iv.setImageBitmap(null);
+
+        // Fast metadata extraction (takes ~20-80ms even for 40+ minute videos!)
+        metaExecutor.execute(() -> {
+            long dur = 0L;
+            int w = 0;
+            int h = 0;
+            float fps = 30f;
+
+            MediaExtractor extractor = new MediaExtractor();
+            try {
+                extractor.setDataSource(this, uri, null);
+                for (int i = 0; i < extractor.getTrackCount(); i++) {
+                    MediaFormat format = extractor.getTrackFormat(i);
+                    String mime = format.getString(MediaFormat.KEY_MIME);
+                    if (mime != null && mime.startsWith("video/")) {
+                        if (format.containsKey(MediaFormat.KEY_DURATION)) {
+                            dur = format.getLong(MediaFormat.KEY_DURATION) / 1000L;
+                        }
+                        if (format.containsKey(MediaFormat.KEY_WIDTH)) {
+                            w = format.getInteger(MediaFormat.KEY_WIDTH);
+                        }
+                        if (format.containsKey(MediaFormat.KEY_HEIGHT)) {
+                            h = format.getInteger(MediaFormat.KEY_HEIGHT);
+                        }
+                        if (format.containsKey(MediaFormat.KEY_FRAME_RATE)) {
+                            int r = format.getInteger(MediaFormat.KEY_FRAME_RATE);
+                            if (r > 0 && r <= 240) fps = r;
+                        }
+                        break;
+                    }
+                }
+            } catch (Exception ignored) {
+            } finally {
+                try {
+                    extractor.release();
+                } catch (Exception ignored) {
+                }
+            }
+
+            // Initialize reusable lazy retriever for thumbnails
+            MediaMetadataRetriever ret = new MediaMetadataRetriever();
+            try {
+                ret.setDataSource(this, uri);
+                if (dur <= 0) {
+                    String ds = ret.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
+                    if (ds != null) dur = Long.parseLong(ds);
+                }
+                if (w <= 0 || h <= 0) {
+                    String ws = ret.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH);
+                    String hs = ret.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT);
+                    if (ws != null) w = Integer.parseInt(ws);
+                    if (hs != null) h = Integer.parseInt(hs);
+                }
+                synchronized (thumbRetrieverLock) {
+                    if (thumbRetriever != null) {
+                        try {
+                            thumbRetriever.release();
+                        } catch (Exception ignored) {
+                        }
+                    }
+                    thumbRetriever = ret;
+                }
+            } catch (Exception e) {
+                try {
+                    ret.release();
+                } catch (Exception ignored) {
+                }
+            }
+
+            final long fDur = Math.max(1L, dur);
+            final int fW = w;
+            final int fH = h;
+            final float fFps = Math.max(1f, fps);
+            final long fTotal = Math.max(1L, Math.round((fDur / 1000.0) * fFps));
+
+            mainHandler.post(() -> {
+                durationMs = fDur;
+                videoWidth = fW;
+                videoHeight = fH;
+                videoFps = fFps;
+                totalFrames = fTotal;
+
+                txtFpsBadge.setText(Math.round(videoFps) + " FPS");
+                txtTotalTime.setText(formatTotalTime(durationMs));
+                seekBar.setMax((int) Math.min(Integer.MAX_VALUE, Math.max(1L, totalFrames - 1)));
+                seekBar.setProgress(0);
+                updateLabelsForFrame(0L, 0L);
+
+                if (videoTexture.isAvailable()) {
+                    initMediaPlayer();
+                }
+                scheduleFilmstripLoad(0);
+            });
+        });
+    }
+
+    private void initMediaPlayer() {
+        if (videoUri == null || videoSurface == null) return;
+        try {
+            if (mediaPlayer != null) {
+                mediaPlayer.release();
+                mediaPlayer = null;
+            }
+            mediaPlayer = new MediaPlayer();
+            mediaPlayer.setDataSource(this, videoUri);
+            mediaPlayer.setSurface(videoSurface);
+            mediaPlayer.setOnPreparedListener(mp -> {
+                loadingSpinner.setVisibility(View.GONE);
+                videoWidth = mp.getVideoWidth() > 0 ? mp.getVideoWidth() : videoWidth;
+                videoHeight = mp.getVideoHeight() > 0 ? mp.getVideoHeight() : videoHeight;
+                applyTextureTransform();
+                applyVolume();
+                seekMediaPlayer(frameToMs(currentFrameIndex));
+            });
+            mediaPlayer.setOnCompletionListener(mp -> {
+                isPlaying = false;
+                btnPlayPause.setImageResource(R.drawable.ic_play);
+                updatePositionUI(durationMs, true);
+            });
+            mediaPlayer.prepareAsync();
+        } catch (Exception e) {
+            loadingSpinner.setVisibility(View.GONE);
+            Toast.makeText(this, "Could not preview video: " + e.getMessage(), Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void applyTextureTransform() {
+        int viewW = videoTexture.getWidth();
+        int viewH = videoTexture.getHeight();
+        if (viewW <= 0 || viewH <= 0 || videoWidth <= 0 || videoHeight <= 0) return;
+
+        float scaleX = 1f;
+        float scaleY = 1f;
+        float videoRatio = (float) videoWidth / videoHeight;
+        float viewRatio = (float) viewW / viewH;
+
+        if (videoRatio > viewRatio) {
+            // Video is wider: fit width, letterbox height
+            scaleY = viewRatio / videoRatio;
+        } else {
+            // Video is taller: fit height, pillarbox width
+            scaleX = videoRatio / viewRatio;
+        }
+
+        Matrix matrix = new Matrix();
+        matrix.setScale(scaleX, scaleY, viewW / 2f, viewH / 2f);
+        videoTexture.setTransform(matrix);
+    }
+
+    private void applyVolume() {
+        if (mediaPlayer != null) {
+            float vol = isMuted ? 0f : 1f;
+            try {
+                mediaPlayer.setVolume(vol, vol);
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private void togglePlayPause() {
+        if (mediaPlayer == null) return;
+        if (isPlaying) {
+            pausePlayback();
+            scheduleFilmstripLoad(0);
+        } else {
+            isPlaying = true;
+            btnPlayPause.setImageResource(R.drawable.ic_pause);
+            mediaPlayer.start();
+            mainHandler.removeCallbacks(playbackTicker);
+            mainHandler.post(playbackTicker);
+        }
+    }
+
+    private void pausePlayback() {
+        if (mediaPlayer != null && isPlaying) {
+            try {
+                mediaPlayer.pause();
+            } catch (Exception ignored) {
+            }
+        }
+        isPlaying = false;
+        btnPlayPause.setImageResource(R.drawable.ic_play);
+        mainHandler.removeCallbacks(playbackTicker);
+    }
+
+    private void stepFrame(int delta) {
+        if (durationMs <= 0) return;
+        pausePlayback();
+        long target = Math.max(0L, Math.min(totalFrames - 1, currentFrameIndex + delta));
+        currentFrameIndex = target;
+        long ms = frameToMs(target);
+        seekBar.setProgress((int) Math.min(seekBar.getMax(), target));
+        seekMediaPlayer(ms);
+        updateLabelsForFrame(target, ms);
+        scheduleFilmstripLoad(40);
+    }
+
+    private void seekMediaPlayer(long ms) {
+        if (mediaPlayer == null) return;
+        try {
+            long clamped = Math.max(0L, Math.min(durationMs, ms));
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                mediaPlayer.seekTo(clamped, MediaPlayer.SEEK_CLOSEST);
+            } else {
+                mediaPlayer.seekTo((int) clamped);
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void updatePositionUI(long posMs, boolean refreshStrip) {
+        long clampedMs = Math.max(0L, Math.min(durationMs, posMs));
+        long frameIdx = Math.max(0L, Math.min(totalFrames - 1, Math.round((clampedMs / 1000.0) * videoFps)));
+        currentFrameIndex = frameIdx;
+        seekBar.setProgress((int) Math.min(seekBar.getMax(), frameIdx));
+        updateLabelsForFrame(frameIdx, clampedMs);
+        if (refreshStrip) {
+            scheduleFilmstripLoad(0);
+        }
+    }
+
+    private void updateLabelsForFrame(long frameIdx, long ms) {
+        txtCurrentTime.setText(formatCurrentTime(ms));
+        txtFrameCounter.setText(String.format(Locale.US, "Frame %d of %d", frameIdx + 1, totalFrames));
+    }
+
+    private long frameToMs(long frameIdx) {
+        return Math.max(0L, Math.min(durationMs, Math.round((frameIdx * 1000.0) / videoFps)));
+    }
+
+    private String formatCurrentTime(long ms) {
+        long totalSec = ms / 1000L;
+        long mins = totalSec / 60L;
+        long secs = totalSec % 60L;
+        long tenths = (ms % 1000L) / 100L;
+        return String.format(Locale.US, "%02d:%02d.%d", mins, secs, tenths);
+    }
+
+    private String formatTotalTime(long ms) {
+        long totalSec = ms / 1000L;
+        long mins = totalSec / 60L;
+        long secs = totalSec % 60L;
+        return String.format(Locale.US, "%02d:%02d", mins, secs);
+    }
+
+    private void scheduleFilmstripLoad(long delayMs) {
+        mainHandler.removeCallbacks(deferredFilmstripTask);
+        mainHandler.postDelayed(deferredFilmstripTask, delayMs);
+    }
+
+    private void loadFilmstripAroundCurrent() {
+        if (videoUri == null || durationMs <= 0) return;
+        final int gen = filmstripGen.incrementAndGet();
+        final long center = currentFrameIndex;
+
+        // Immediately paint any cached thumbnails for zero-latency scrubbing
+        for (int i = 0; i < 5; i++) {
+            long fIdx = center + (i - 2);
+            if (fIdx < 0 || fIdx >= totalFrames) {
+                thumbs[i].setImageBitmap(null);
+            } else {
+                Bitmap cached = thumbCache.get(fIdx);
+                if (cached != null && !cached.isRecycled()) {
+                    thumbs[i].setImageBitmap(cached);
+                }
+            }
+        }
+
+        // Decode uncached thumbnails lazily on background thread
+        thumbExecutor.execute(() -> {
+            // Load center frame first so user sees active frame immediately
+            int[] order = new int[]{2, 1, 3, 0, 4};
+            for (int slot : order) {
+                if (filmstripGen.get() != gen) return;
+                final long fIdx = center + (slot - 2);
+                if (fIdx < 0 || fIdx >= totalFrames) continue;
+                if (thumbCache.get(fIdx) != null) continue;
+
+                long timeUs = frameToMs(fIdx) * 1000L;
+                Bitmap bmp = null;
+                synchronized (thumbRetrieverLock) {
+                    if (thumbRetriever == null) return;
+                    try {
+                        int opt = (slot == 2)
+                                ? MediaMetadataRetriever.OPTION_CLOSEST
+                                : MediaMetadataRetriever.OPTION_CLOSEST_SYNC;
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1 && videoWidth > 0 && videoHeight > 0) {
+                            int th = Math.max(1, Math.round((float) videoHeight * THUMB_WIDTH / videoWidth));
+                            bmp = thumbRetriever.getScaledFrameAtTime(timeUs, opt, THUMB_WIDTH, th);
+                        } else {
+                            Bitmap full = thumbRetriever.getFrameAtTime(timeUs, opt);
+                            if (full != null) {
+                                int th = Math.max(1, Math.round((float) full.getHeight() * THUMB_WIDTH / full.getWidth()));
+                                bmp = Bitmap.createScaledBitmap(full, THUMB_WIDTH, th, true);
+                                if (bmp != full) full.recycle();
+                            }
+                        }
+                    } catch (Exception ignored) {
+                    }
+                }
+
+                if (bmp != null) {
+                    thumbCache.put(fIdx, bmp);
+                    final Bitmap finalBmp = bmp;
+                    mainHandler.post(() -> {
+                        if (filmstripGen.get() == gen) {
+                            thumbs[slot].setImageBitmap(finalBmp);
+                        }
+                    });
+                }
+            }
+        });
+    }
+
+    private void onSaveClicked() {
+        if (videoUri == null || isSaving) return;
+        if (saveFolderUri == null) {
+            pendingSaveAfterFolder = true;
+            Toast.makeText(this, "Choose a folder to save your frame.", Toast.LENGTH_SHORT).show();
+            openFolderPicker();
+            return;
+        }
+        saveCurrentFrame();
+    }
+
+    private void saveCurrentFrame() {
+        if (videoUri == null || saveFolderUri == null || isSaving) return;
+        isSaving = true;
+        txtSaveBtn.setText("Saving\u2026");
+
+        final long targetFrame = currentFrameIndex;
+        final long timeUs = frameToMs(targetFrame) * 1000L;
+        final Uri vUri = videoUri;
+        final Uri fUri = saveFolderUri;
+        final int fmt = formatIndex;
+
+        final String ext = (fmt == 1) ? "jpg" : (fmt == 2 ? "webp" : "png");
+        final String mime = (fmt == 1) ? "image/jpeg" : (fmt == 2 ? "image/webp" : "image/png");
+        final Bitmap.CompressFormat compress = (fmt == 1)
+                ? Bitmap.CompressFormat.JPEG
+                : (fmt == 2
+                ? (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ? Bitmap.CompressFormat.WEBP_LOSSY : Bitmap.CompressFormat.WEBP)
+                : Bitmap.CompressFormat.PNG);
+        final int quality = (fmt == 1) ? 95 : (fmt == 2 ? 92 : 100);
+
+        String base = videoName.replaceAll("\\.[^.]+$", "").replaceAll("[^a-zA-Z0-9_-]+", "_");
+        if (base.length() > 22) base = base.substring(0, 22);
+        if (base.isEmpty()) base = "frame";
+        final String filename = String.format(Locale.US, "%s_frame_%05d.%s", base, targetFrame + 1, ext);
+
+        saveExecutor.execute(() -> {
+            MediaMetadataRetriever retriever = new MediaMetadataRetriever();
+            Bitmap full = null;
+            try {
+                retriever.setDataSource(this, vUri);
+                full = retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST);
+                if (full == null) {
+                    full = retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
+                }
+                if (full == null) {
+                    throw new IllegalStateException("Could not decode frame");
+                }
+
+                ContentResolver resolver = getContentResolver();
+                Uri parentDoc = DocumentsContract.buildDocumentUriUsingTree(
+                        fUri, DocumentsContract.getTreeDocumentId(fUri));
+                Uri created = DocumentsContract.createDocument(resolver, parentDoc, mime, filename);
+                if (created == null) {
+                    throw new IllegalStateException("Could not create file in selected folder");
+                }
+
+                try (OutputStream out = resolver.openOutputStream(created)) {
+                    if (out == null) throw new IllegalStateException("Could not open output stream");
+                    full.compress(compress, quality, out);
+                }
+
+                mainHandler.post(() -> Toast.makeText(this, "Saved " + filename, Toast.LENGTH_SHORT).show());
+            } catch (Exception e) {
+                mainHandler.post(() -> Toast.makeText(this, "Save failed: " + e.getMessage(), Toast.LENGTH_LONG).show());
+            } finally {
+                if (full != null && !full.isRecycled()) {
+                    full.recycle();
+                }
+                try {
+                    retriever.release();
+                } catch (Exception ignored) {
+                }
+                mainHandler.post(() -> {
+                    isSaving = false;
+                    txtSaveBtn.setText("Save");
+                });
+            }
+        });
     }
 
     private String queryDisplayName(Uri uri) {
@@ -258,354 +711,82 @@ public class MainActivity extends Activity {
         try (Cursor cursor = getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
             if (cursor != null && cursor.moveToFirst()) {
                 int idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME);
-                if (idx >= 0) {
-                    name = cursor.getString(idx);
-                }
+                if (idx >= 0) name = cursor.getString(idx);
             }
         } catch (Exception ignored) {
         }
         return name;
     }
 
-    private void loadVideo(Uri uri) {
-        clearFrames();
-        selectedVideoUri = uri;
-        videoDisplayName = queryDisplayName(uri);
-        txtVideoName.setText(videoDisplayName);
-        txtVideoMeta.setText("Reading video info\u2026");
+    private void closeCaptureView() {
+        pausePlayback();
+        releaseMedia();
+        captureView.setVisibility(View.GONE);
+        homeView.setVisibility(View.VISIBLE);
+    }
 
-        emptyState.setVisibility(View.GONE);
-        workspace.setVisibility(View.VISIBLE);
-
-        executor.execute(() -> {
-            MediaMetadataRetriever retriever = new MediaMetadataRetriever();
+    private void releaseMedia() {
+        filmstripGen.incrementAndGet();
+        mainHandler.removeCallbacks(playbackTicker);
+        mainHandler.removeCallbacks(deferredFilmstripTask);
+        if (mediaPlayer != null) {
             try {
-                retriever.setDataSource(this, uri);
-                String durStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
-                String wStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH);
-                String hStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT);
-                videoDurationMs = durStr != null ? Long.parseLong(durStr) : 0L;
-                videoWidth = wStr != null ? Integer.parseInt(wStr) : 0;
-                videoHeight = hStr != null ? Integer.parseInt(hStr) : 0;
-
-                mainHandler.post(() -> {
-                    String meta = String.format("%d\u00D7%d  \u2022  %.1f sec", videoWidth, videoHeight, videoDurationMs / 1000.0);
-                    txtVideoMeta.setText(meta);
-                });
-            } catch (Exception e) {
-                mainHandler.post(() -> {
-                    txtVideoMeta.setText("Could not read metadata");
-                    Toast.makeText(this, "Error reading video: " + e.getMessage(), Toast.LENGTH_LONG).show();
-                });
-            } finally {
+                mediaPlayer.release();
+            } catch (Exception ignored) {
+            }
+            mediaPlayer = null;
+        }
+        synchronized (thumbRetrieverLock) {
+            if (thumbRetriever != null) {
                 try {
-                    retriever.release();
+                    thumbRetriever.release();
                 } catch (Exception ignored) {
                 }
-            }
-        });
-    }
-
-    private long getStepMs() {
-        switch (spinnerFps.getSelectedItemPosition()) {
-            case 0: return 1000L;  // 1 fps
-            case 1: return 500L;   // 2 fps
-            case 2: return 200L;   // 5 fps
-            case 3: return 100L;   // 10 fps
-            case 4: return 67L;    // 15 fps
-            case 5: return 42L;    // 24 fps
-            case 6: return 33L;    // 30 fps
-            case 7: return 2000L;  // every 2 sec
-            default: return 500L;
-        }
-    }
-
-    private String getFormatMime() {
-        switch (spinnerFormat.getSelectedItemPosition()) {
-            case 1: return "image/jpeg";
-            case 2: return "image/webp";
-            default: return "image/png";
-        }
-    }
-
-    private String getFormatExtension() {
-        switch (spinnerFormat.getSelectedItemPosition()) {
-            case 1: return "jpg";
-            case 2: return "webp";
-            default: return "png";
-        }
-    }
-
-    private Bitmap.CompressFormat getCompressFormat() {
-        switch (spinnerFormat.getSelectedItemPosition()) {
-            case 1: return Bitmap.CompressFormat.JPEG;
-            case 2:
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    return Bitmap.CompressFormat.WEBP_LOSSY;
-                } else {
-                    return Bitmap.CompressFormat.WEBP;
-                }
-            default: return Bitmap.CompressFormat.PNG;
-        }
-    }
-
-    private int getCompressQuality() {
-        switch (spinnerFormat.getSelectedItemPosition()) {
-            case 1: return 92;
-            case 2: return 90;
-            default: return 100;
-        }
-    }
-
-    private String getPrefix() {
-        String base = videoDisplayName.replaceAll("\\.[^.]+$", "");
-        base = base.replaceAll("[^a-zA-Z0-9_-]+", "_");
-        if (base.length() > 20) base = base.substring(0, 20);
-        return base.isEmpty() ? "frame" : base;
-    }
-
-    private void clearFrames() {
-        for (FrameItem item : frames) {
-            if (item.thumb != null && !item.thumb.isRecycled()) {
-                item.thumb.recycle();
-            }
-            if (item.file != null && item.file.exists()) {
-                item.file.delete();
+                thumbRetriever = null;
             }
         }
-        frames.clear();
-        if (adapter != null) {
-            adapter.notifyDataSetChanged();
+    }
+
+    @Override
+    public void onSurfaceTextureAvailable(SurfaceTexture surface, int width, int height) {
+        videoSurface = new Surface(surface);
+        if (videoUri != null && mediaPlayer == null) {
+            initMediaPlayer();
         }
-        selectionBar.setVisibility(View.GONE);
-        saveBar.setVisibility(View.GONE);
-        updateSelectionUI();
     }
 
-    private void startExtraction() {
-        if (selectedVideoUri == null || isBusy) return;
-
-        clearFrames();
-        cancelRequested.set(false);
-        isBusy = true;
-
-        btnExtract.setEnabled(false);
-        btnStop.setVisibility(View.VISIBLE);
-        btnStop.setEnabled(true);
-        progressWrap.setVisibility(View.VISIBLE);
-        selectionBar.setVisibility(View.VISIBLE);
-        saveBar.setVisibility(View.VISIBLE);
-        progressBar.setProgress(0);
-
-        final long stepMs = getStepMs();
-        final String mime = getFormatMime();
-        final String ext = getFormatExtension();
-        final Bitmap.CompressFormat compressFormat = getCompressFormat();
-        final int quality = getCompressQuality();
-        final String prefix = getPrefix();
-
-        final File cacheDir = new File(getCacheDir(), "frames");
-        if (!cacheDir.exists()) cacheDir.mkdirs();
-
-        executor.execute(() -> {
-            MediaMetadataRetriever retriever = new MediaMetadataRetriever();
-            try {
-                retriever.setDataSource(this, selectedVideoUri);
-                long dur = videoDurationMs;
-                if (dur <= 0) {
-                    String durStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
-                    dur = durStr != null ? Long.parseLong(durStr) : 0L;
-                }
-                if (dur <= 0) {
-                    mainHandler.post(() -> Toast.makeText(this, "Could not determine video duration.", Toast.LENGTH_LONG).show());
-                    return;
-                }
-
-                List<Long> timestampsUs = new ArrayList<>();
-                for (long ms = 0; ms <= dur; ms += stepMs) {
-                    timestampsUs.add(ms * 1000L);
-                    if (timestampsUs.size() >= 1200) break;
-                }
-
-                int total = timestampsUs.size();
-                for (int i = 0; i < total; i++) {
-                    if (cancelRequested.get()) break;
-
-                    long timeUs = timestampsUs.get(i);
-                    Bitmap full = retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST);
-                    if (full == null) {
-                        full = retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
-                    }
-                    if (full == null) continue;
-
-                    String filename = String.format("%s_%04d.%s", prefix, i + 1, ext);
-                    File outFile = new File(cacheDir, filename);
-                    try (FileOutputStream fos = new FileOutputStream(outFile)) {
-                        full.compress(compressFormat, quality, fos);
-                    }
-
-                    int thumbW = Math.min(THUMB_MAX_WIDTH, full.getWidth());
-                    int thumbH = Math.max(1, Math.round((float) full.getHeight() * thumbW / full.getWidth()));
-                    Bitmap thumb = Bitmap.createScaledBitmap(full, thumbW, thumbH, true);
-                    if (thumb != full) {
-                        full.recycle();
-                    }
-
-                    FrameItem item = new FrameItem(i, timeUs, outFile, filename, mime, thumb);
-                    int done = i + 1;
-                    int pct = Math.round((done * 100f) / total);
-
-                    mainHandler.post(() -> {
-                        frames.add(item);
-                        adapter.notifyDataSetChanged();
-                        progressBar.setProgress(pct);
-                        txtProgress.setText("Extracting frame " + done + " / " + total + " (" + pct + "%)");
-                        updateSelectionUI();
-                    });
-                }
-
-                boolean stopped = cancelRequested.get();
-                mainHandler.post(() -> {
-                    String msg = stopped ? "Stopped at " + frames.size() + " frames." : "Extracted " + frames.size() + " frames!";
-                    Toast.makeText(this, msg, Toast.LENGTH_SHORT).show();
-                });
-            } catch (Exception e) {
-                mainHandler.post(() -> Toast.makeText(this, "Extraction error: " + e.getMessage(), Toast.LENGTH_LONG).show());
-            } finally {
-                try {
-                    retriever.release();
-                } catch (Exception ignored) {
-                }
-                mainHandler.post(() -> {
-                    isBusy = false;
-                    btnExtract.setEnabled(true);
-                    btnStop.setVisibility(View.GONE);
-                    progressWrap.setVisibility(View.GONE);
-                    updateSelectionUI();
-                });
-            }
-        });
+    @Override
+    public void onSurfaceTextureSizeChanged(SurfaceTexture surface, int width, int height) {
+        applyTextureTransform();
     }
 
-    private void updateSelectionUI() {
-        int selectedCount = 0;
-        for (FrameItem item : frames) {
-            if (item.selected) selectedCount++;
+    @Override
+    public boolean onSurfaceTextureDestroyed(SurfaceTexture surface) {
+        pausePlayback();
+        if (videoSurface != null) {
+            videoSurface.release();
+            videoSurface = null;
         }
-        int total = frames.size();
-        txtSelectionCount.setText(selectedCount + " of " + total + " selected");
-        btnSaveSelected.setText("Save Selected (" + selectedCount + ")");
-        btnSaveAll.setText("Save All (" + total + ")");
-        btnSaveSelected.setEnabled(selectedCount > 0 && !isBusy);
-        btnSaveAll.setEnabled(total > 0 && !isBusy);
+        return true;
     }
 
-    private void requestSaveFrames(List<FrameItem> list) {
-        if (isBusy) return;
-        if (saveFolderTreeUri == null) {
-            pendingSaveList = list;
-            Toast.makeText(this, "Choose a folder to save your frames.", Toast.LENGTH_SHORT).show();
-            openFolderPicker();
-            return;
-        }
-        saveFramesToFolder(list);
+    @Override
+    public void onSurfaceTextureUpdated(SurfaceTexture surface) {
     }
 
-    private void saveFramesToFolder(List<FrameItem> list) {
-        if (saveFolderTreeUri == null || list.isEmpty()) return;
-
-        isBusy = true;
-        progressWrap.setVisibility(View.VISIBLE);
-        progressBar.setProgress(0);
-        updateSelectionUI();
-
-        executor.execute(() -> {
-            int saved = 0;
-            int total = list.size();
-            try {
-                ContentResolver resolver = getContentResolver();
-                Uri parentDocUri = DocumentsContract.buildDocumentUriUsingTree(
-                        saveFolderTreeUri,
-                        DocumentsContract.getTreeDocumentId(saveFolderTreeUri)
-                );
-
-                byte[] buffer = new byte[16384];
-                for (int i = 0; i < total; i++) {
-                    FrameItem item = list.get(i);
-                    Uri created = DocumentsContract.createDocument(resolver, parentDocUri, item.mimeType, item.filename);
-                    if (created == null) {
-                        throw new IllegalStateException("Could not create " + item.filename);
-                    }
-                    try (InputStream in = new FileInputStream(item.file);
-                         OutputStream out = resolver.openOutputStream(created)) {
-                        if (out == null) throw new IllegalStateException("Could not write " + item.filename);
-                        int read;
-                        while ((read = in.read(buffer)) != -1) {
-                            out.write(buffer, 0, read);
-                        }
-                    }
-                    saved++;
-                    int pct = Math.round((saved * 100f) / total);
-                    int done = saved;
-                    mainHandler.post(() -> {
-                        progressBar.setProgress(pct);
-                        txtProgress.setText("Saving " + done + " / " + total + " (" + pct + "%)");
-                    });
-                }
-
-                int finalSaved = saved;
-                mainHandler.post(() -> Toast.makeText(this, "Saved " + finalSaved + " frame(s) to selected folder!", Toast.LENGTH_LONG).show());
-            } catch (Exception e) {
-                mainHandler.post(() -> Toast.makeText(this, "Save failed: " + e.getMessage(), Toast.LENGTH_LONG).show());
-            } finally {
-                mainHandler.post(() -> {
-                    isBusy = false;
-                    progressWrap.setVisibility(View.GONE);
-                    updateSelectionUI();
-                });
-            }
-        });
-    }
-
-    private void showPreviewDialog(FrameItem item) {
-        Dialog dialog = new Dialog(this);
-        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
-        dialog.setContentView(R.layout.dialog_preview);
-
-        TextView title = dialog.findViewById(R.id.txtPreviewTitle);
-        ImageView img = dialog.findViewById(R.id.imgPreview);
-        Button btnToggle = dialog.findViewById(R.id.btnPreviewToggle);
-        Button btnSave = dialog.findViewById(R.id.btnPreviewSave);
-        Button btnClose = dialog.findViewById(R.id.btnClosePreview);
-
-        title.setText(item.getFormattedIndex() + "  \u2022  " + item.getFormattedTime());
-        Bitmap full = BitmapFactory.decodeFile(item.file.getAbsolutePath());
-        img.setImageBitmap(full != null ? full : item.thumb);
-        btnToggle.setText(item.selected ? "Deselect Frame" : "Select Frame");
-
-        btnToggle.setOnClickListener(v -> {
-            item.selected = !item.selected;
-            btnToggle.setText(item.selected ? "Deselect Frame" : "Select Frame");
-            adapter.notifyDataSetChanged();
-            updateSelectionUI();
-        });
-
-        btnSave.setOnClickListener(v -> {
-            List<FrameItem> single = new ArrayList<>();
-            single.add(item);
-            dialog.dismiss();
-            requestSaveFrames(single);
-        });
-
-        btnClose.setOnClickListener(v -> dialog.dismiss());
-        dialog.show();
+    @Override
+    protected void onPause() {
+        super.onPause();
+        pausePlayback();
     }
 
     @Override
     protected void onDestroy() {
         super.onDestroy();
-        cancelRequested.set(true);
-        executor.shutdownNow();
-        clearFrames();
+        releaseMedia();
+        metaExecutor.shutdownNow();
+        thumbExecutor.shutdownNow();
+        saveExecutor.shutdownNow();
+        thumbCache.evictAll();
     }
 }
