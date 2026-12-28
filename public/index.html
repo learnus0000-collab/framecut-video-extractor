@@ -1,0 +1,343 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>FrameCut — Video Frame Extractor</title>
+  <meta name="description" content="Upload any video, extract every frame locally in your browser, select the frames you need, and save directly to any folder on your device.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="2" y="4" width="20" height="16" rx="2.5"></rect>
+            <path d="M7 4v16M17 4v16M2 12h20"></path>
+          </svg>
+        </span>
+        <div>
+          <h1 class="brand-title">FrameCut</h1>
+          <p class="brand-subtitle">Video Frame Extractor</p>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <button id="headerFolderBtn" class="btn btn-folder" type="button" title="Choose a folder on your device to save extracted frames">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"></path>
+          </svg>
+          <span id="headerFolderLabel">Select Save Folder</span>
+        </button>
+
+        <button id="newVideoBtn" class="btn btn-ghost hidden" type="button">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+            <polyline points="17 8 12 3 7 8"></polyline>
+            <line x1="12" y1="3" x2="12" y2="15"></line>
+          </svg>
+          <span>New Video</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Hidden native file input -->
+    <input id="videoFileInput" type="file" accept="video/*" class="sr-only" aria-label="Upload video file">
+
+    <!-- Main Content -->
+    <main class="main">
+      <!-- Browser Folder Support Notice (only shown if showDirectoryPicker is unavailable) -->
+      <div id="fallbackNotice" class="notice-banner hidden" role="status">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="10"></circle>
+          <line x1="12" y1="16" x2="12" y2="12"></line>
+          <line x1="12" y1="8" x2="12.01" y2="8"></line>
+        </svg>
+        <span id="fallbackNoticeText">Your browser does not support direct folder selection. Frames will be saved as a ZIP file to your Downloads folder. Use Chrome or Edge on desktop to write directly to any folder.</span>
+      </div>
+
+      <!-- Empty / Upload State -->
+      <section id="uploadSection" class="upload-section">
+        <div id="dropzone" class="dropzone" role="button" tabindex="0" aria-label="Drop a video file here or click to browse">
+          <div class="dropzone-icon" aria-hidden="true">
+            <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="2" y="4" width="20" height="16" rx="3"></rect>
+              <polygon points="10 9 15 12 10 15 10 9"></polygon>
+            </svg>
+          </div>
+          <h2 class="dropzone-title">Drop a video to separate every frame</h2>
+          <p class="dropzone-desc">Supports MP4, WebM, MOV, and M4V. Pick the frames you want and save them straight to any folder on your device.</p>
+          <div class="dropzone-cta">
+            <button id="browseVideoBtn" class="btn btn-primary btn-lg" type="button">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                <polyline points="17 8 12 3 7 8"></polyline>
+                <line x1="12" y1="3" x2="12" y2="15"></line>
+              </svg>
+              <span>Choose Video</span>
+            </button>
+          </div>
+          <p class="dropzone-privacy">Processed completely on your device — your video is never uploaded to a server.</p>
+        </div>
+
+        <div class="quick-steps" aria-label="How it works">
+          <div class="step-item">
+            <span class="step-num">01</span>
+            <div>
+              <strong>Upload video</strong>
+              <p>Inspect resolution, duration, and choose exact FPS or every frame.</p>
+            </div>
+          </div>
+          <div class="step-item">
+            <span class="step-num">02</span>
+            <div>
+              <strong>Select frames</strong>
+              <p>Click frames to pick individually, or Shift+Click to select a range.</p>
+            </div>
+          </div>
+          <div class="step-item">
+            <span class="step-num">03</span>
+            <div>
+              <strong>Save to any folder</strong>
+              <p>Choose a destination folder and export selected or all frames at once.</p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Workspace State (shown after loading video) -->
+      <section id="workspaceSection" class="workspace hidden">
+        <!-- Video Meta & Extraction Controls Card -->
+        <div class="control-panel">
+          <div class="video-summary">
+            <div class="video-preview-wrap">
+              <video id="previewVideo" muted playsinline preload="metadata"></video>
+              <span id="videoDurationBadge" class="video-badge">00:00.0</span>
+            </div>
+            <div class="video-meta">
+              <div class="video-name-row">
+                <h2 id="videoFileName" class="video-name">video.mp4</h2>
+                <span id="videoFileSize" class="meta-pill">0 MB</span>
+              </div>
+              <div class="meta-grid">
+                <span class="meta-item"><span class="meta-label">Resolution</span> <strong id="videoDimensions">—</strong></span>
+                <span class="meta-item"><span class="meta-label">Duration</span> <strong id="videoDuration">—</strong></span>
+                <span class="meta-item"><span class="meta-label">Est. Frames</span> <strong id="estimatedFrames" class="mono accent-text">—</strong></span>
+                <span class="meta-item"><span class="meta-label">Save Folder</span> <strong id="panelFolderName">Not selected</strong></span>
+              </div>
+            </div>
+          </div>
+
+          <div class="controls-divider"></div>
+
+          <div class="controls-grid">
+            <div class="control-field">
+              <label for="extractMode">Extraction Rate</label>
+              <select id="extractMode">
+                <option value="fps-24">Every frame · 24 fps</option>
+                <option value="fps-25">Every frame · 25 fps</option>
+                <option value="fps-30" selected>Every frame · 30 fps</option>
+                <option value="fps-60">Every frame · 60 fps</option>
+                <option value="custom-fps">Custom FPS</option>
+                <option value="interval">Every N seconds</option>
+              </select>
+            </div>
+
+            <div id="customFpsWrap" class="control-field hidden">
+              <label for="customFpsInput">Frames per second</label>
+              <input id="customFpsInput" type="number" min="0.1" max="120" step="0.1" value="10">
+            </div>
+
+            <div id="intervalWrap" class="control-field hidden">
+              <label for="intervalInput">Seconds between frames</label>
+              <input id="intervalInput" type="number" min="0.05" max="600" step="0.05" value="1">
+            </div>
+
+            <div class="control-field">
+              <label for="outputFormat">Image Format</label>
+              <select id="outputFormat">
+                <option value="image/png" selected>PNG (Lossless)</option>
+                <option value="image/jpeg">JPEG (Compact)</option>
+                <option value="image/webp">WebP (Balanced)</option>
+              </select>
+            </div>
+
+            <div id="qualityWrap" class="control-field hidden">
+              <label for="qualityInput">Quality <span id="qualityValue" class="mono">92%</span></label>
+              <input id="qualityInput" type="range" min="40" max="100" value="92">
+            </div>
+
+            <div class="control-field">
+              <label for="rangeStart">Start (sec)</label>
+              <input id="rangeStart" type="number" min="0" step="0.1" value="0">
+            </div>
+
+            <div class="control-field">
+              <label for="rangeEnd">End (sec)</label>
+              <input id="rangeEnd" type="number" min="0" step="0.1" value="0">
+            </div>
+
+            <div class="control-field">
+              <label for="filenamePrefix">Filename Prefix</label>
+              <input id="filenamePrefix" type="text" maxlength="40" value="frame" placeholder="frame">
+            </div>
+          </div>
+
+          <div class="controls-footer">
+            <p id="estimateWarning" class="warning-inline hidden" role="status"></p>
+            <div class="controls-buttons">
+              <button id="cancelExtractBtn" class="btn btn-danger hidden" type="button">Stop Extraction</button>
+              <button id="extractBtn" class="btn btn-primary" type="button">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="2" y="4" width="20" height="16" rx="2"></rect>
+                  <path d="M8 4v16M16 4v16"></path>
+                </svg>
+                <span id="extractBtnLabel">Extract Frames</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Live Progress Strip -->
+        <div id="progressBarWrap" class="progress-panel hidden" role="status" aria-live="polite">
+          <div class="progress-header">
+            <span id="progressTitle">Extracting frames…</span>
+            <span id="progressStats" class="mono">0 / 0</span>
+          </div>
+          <div class="progress-track">
+            <div id="progressFill" class="progress-fill" style="width: 0%"></div>
+          </div>
+        </div>
+
+        <!-- Sticky Selection & Save Toolbar -->
+        <div id="framesToolbar" class="frames-toolbar hidden">
+          <div class="toolbar-left">
+            <span class="selection-summary">
+              <strong id="selectedCount">0</strong> of <strong id="totalCount">0</strong> selected
+            </span>
+            <div class="toolbar-divider"></div>
+            <button id="selectAllBtn" class="btn btn-sm btn-ghost" type="button">Select All</button>
+            <button id="clearSelectionBtn" class="btn btn-sm btn-ghost" type="button">Clear</button>
+            <button id="invertSelectionBtn" class="btn btn-sm btn-ghost" type="button">Invert</button>
+            <div class="dropdown-wrap">
+              <select id="quickSelectStep" class="select-compact" aria-label="Select every Nth frame">
+                <option value="">Every Nth…</option>
+                <option value="2">Every 2nd frame</option>
+                <option value="5">Every 5th frame</option>
+                <option value="10">Every 10th frame</option>
+                <option value="24">Every 24th frame</option>
+                <option value="30">Every 30th frame</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="toolbar-right">
+            <div class="size-control" title="Adjust thumbnail size">
+              <span class="size-label">Size</span>
+              <input id="thumbSizeSlider" type="range" min="150" max="360" value="220" aria-label="Thumbnail size">
+            </div>
+
+            <button id="toolbarFolderBtn" class="btn btn-sm btn-folder" type="button">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"></path>
+              </svg>
+              <span id="toolbarFolderLabel">Select Folder</span>
+            </button>
+
+            <button id="saveSelectedBtn" class="btn btn-sm btn-primary" type="button" disabled>
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"></path>
+                <polyline points="17 21 17 13 7 13 7 21"></polyline>
+                <polyline points="7 3 7 8 15 8"></polyline>
+              </svg>
+              <span id="saveSelectedLabel">Save Selected (0)</span>
+            </button>
+
+            <button id="saveAllBtn" class="btn btn-sm btn-secondary" type="button">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                <polyline points="7 10 12 15 17 10"></polyline>
+                <line x1="12" y1="15" x2="12" y2="3"></line>
+              </svg>
+              <span id="saveAllLabel">Save All (0)</span>
+            </button>
+
+            <button id="downloadZipBtn" class="btn btn-sm btn-ghost" type="button" title="Download selected frames (or all if none selected) as a single ZIP archive">
+              <span>ZIP</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Frame Contact Sheet Grid -->
+        <div id="framesGrid" class="frames-grid" aria-label="Extracted video frames"></div>
+
+        <!-- Empty hint after video loaded before extraction -->
+        <div id="preExtractHint" class="pre-extract-hint">
+          <p>Adjust your rate and format above, then click <strong>Extract Frames</strong> to separate every frame from this video.</p>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Lightbox Modal for Full-Resolution Frame Preview -->
+  <div id="lightbox" class="lightbox hidden" role="dialog" aria-modal="true" aria-label="Frame preview">
+    <div class="lightbox-backdrop"></div>
+    <div class="lightbox-content">
+      <div class="lightbox-topbar">
+        <div class="lightbox-meta">
+          <span id="lightboxFrameNum" class="mono accent-text">#0001</span>
+          <span id="lightboxTimestamp" class="mono">00:00.000</span>
+          <span id="lightboxFilename" class="lightbox-filename">frame_0001.png</span>
+          <span id="lightboxSize" class="meta-pill">0 KB</span>
+        </div>
+        <div class="lightbox-actions">
+          <button id="lightboxSelectBtn" class="btn btn-sm btn-ghost" type="button">Select Frame</button>
+          <button id="lightboxSaveBtn" class="btn btn-sm btn-primary" type="button">Save Frame</button>
+          <button id="lightboxCloseBtn" class="btn btn-sm btn-icon" type="button" aria-label="Close preview">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <line x1="18" y1="6" x2="6" y2="18"></line>
+              <line x1="6" y1="6" x2="18" y2="18"></line>
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="lightbox-stage">
+        <button id="lightboxPrevBtn" class="nav-arrow nav-prev" type="button" aria-label="Previous frame">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="15 18 9 12 15 6"></polyline>
+          </svg>
+        </button>
+        <img id="lightboxImg" alt="Full-resolution extracted frame">
+        <button id="lightboxNextBtn" class="nav-arrow nav-next" type="button" aria-label="Next frame">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="9 18 15 12 9 6"></polyline>
+          </svg>
+        </button>
+      </div>
+
+      <p class="lightbox-shortcuts">
+        <span><kbd>←</kbd> <kbd>→</kbd> Navigate</span>
+        <span><kbd>Space</kbd> Select / Deselect</span>
+        <span><kbd>S</kbd> Save frame</span>
+        <span><kbd>Esc</kbd> Close</span>
+      </p>
+    </div>
+  </div>
+
+  <!-- Toast Stack -->
+  <div id="toastStack" class="toast-stack" aria-live="polite"></div>
+
+  <!-- Offscreen video & canvas for deterministic extraction -->
+  <video id="extractorVideo" muted playsinline preload="auto" class="offscreen-media"></video>
+  <canvas id="extractorCanvas" class="offscreen-media"></canvas>
+
+  <script src="/zip.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>

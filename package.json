@@ -1,0 +1,13 @@
+{
+  "name": "framecut-video-frame-extractor",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Local browser-based video frame extractor with folder selection and batch export.",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
