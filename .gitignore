@@ -3,3 +3,12 @@ node_modules/
 .env.*
 *.log
 .DS_Store
+
+# Android / Gradle build outputs
+.gradle/
+build/
+app/build/
+local.properties
+debug.keystore
+*.keystore
+*.jks
