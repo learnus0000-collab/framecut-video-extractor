@@ -75,6 +75,8 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
     private boolean isSaving = false;
     private int formatIndex = 0; // 0=PNG, 1=JPG, 2=WEBP
     private long lastPreviewSeekAt = 0L;
+    private boolean isSeeking = false;
+    private long pendingSeekMs = -1L;
 
     // Hold-to-repeat state
     private int holdDelta = 0;
@@ -498,9 +500,20 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
                 mediaPlayer.release();
                 mediaPlayer = null;
             }
+            isSeeking = false;
+            pendingSeekMs = -1L;
             mediaPlayer = new MediaPlayer();
             mediaPlayer.setDataSource(this, videoUri);
             mediaPlayer.setSurface(videoSurface);
+            mediaPlayer.setOnSeekCompleteListener(mp -> {
+                if (pendingSeekMs >= 0L) {
+                    long nextMs = pendingSeekMs;
+                    pendingSeekMs = -1L;
+                    dispatchExactSeek(nextMs);
+                } else {
+                    isSeeking = false;
+                }
+            });
             mediaPlayer.setOnPreparedListener(mp -> {
                 loadingSpinner.setVisibility(View.GONE);
                 videoWidth = mp.getVideoWidth() > 0 ? mp.getVideoWidth() : videoWidth;
@@ -591,15 +604,30 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
 
     private void seekMediaPlayer(long ms, boolean exact) {
         if (mediaPlayer == null) return;
+        long clamped = Math.max(0L, Math.min(durationMs, ms));
+        if (isSeeking) {
+            // Coalesce overlapping seeks: always keep only the latest target frame
+            pendingSeekMs = clamped;
+            return;
+        }
+        dispatchExactSeek(clamped);
+    }
+
+    private void dispatchExactSeek(long clampedMs) {
+        if (mediaPlayer == null) {
+            isSeeking = false;
+            return;
+        }
         try {
-            long clamped = Math.max(0L, Math.min(durationMs, ms));
+            isSeeking = true;
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                int mode = exact ? MediaPlayer.SEEK_CLOSEST : MediaPlayer.SEEK_CLOSEST_SYNC;
-                mediaPlayer.seekTo(clamped, mode);
+                // Always use SEEK_CLOSEST so preview never jumps 1-2s to a distant keyframe
+                mediaPlayer.seekTo(clampedMs, MediaPlayer.SEEK_CLOSEST);
             } else {
-                mediaPlayer.seekTo((int) clamped);
+                mediaPlayer.seekTo((int) clampedMs);
             }
         } catch (Exception ignored) {
+            isSeeking = false;
         }
     }
 
@@ -797,6 +825,8 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
 
     private void releaseMedia() {
         holdDelta = 0;
+        isSeeking = false;
+        pendingSeekMs = -1L;
         filmstripGen.incrementAndGet();
         mainHandler.removeCallbacks(playbackTicker);
         mainHandler.removeCallbacks(holdRepeatTask);
